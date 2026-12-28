@@ -1,0 +1,121 @@
+/// Drains events from the macOS host and applies the saved layout.
+namespace panemia
+
+priv extern service Mac {
+    fn init() = "pan_init"
+    fn next_event(mut out: [u8]) -> u64 = "pan_next_event"
+    fn displays(mut out: [u8]) -> u64 = "pan_displays"
+    fn windows(mut out: [u8]) -> u64 = "pan_windows"
+    fn front(mut out: [u8]) -> u64 = "pan_front"
+    fn move_window(id: u64, x: f64, y: f64, w: f64, h: f64) = "pan_move"
+    fn menu(app: [u8], mode: i32) = "pan_menu"
+    fn flash(text: [u8]) = "pan_flash"
+    fn alert(text: [u8]) = "pan_alert"
+}
+
+priv fn config_dir() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    "$home/Library/Application Support/Panemia"
+}
+
+priv fn load(path: str) -> Config needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if !std.sys.Fs.exists(path)? { return Config { setups: [] } }
+    std.json.decode<Config>(std.sys.Fs.read_text(path)?)?
+}
+
+priv fn store(dir: str, path: str, c: Config) needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    std.sys.Fs.make_dir_all(dir)?
+    let text = std.json.format_pretty(std.json.encode(c))?
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
+}
+
+priv fn flash(text: str) needs { Mac } { Mac.flash(std.bytes.of_str(text)) }
+
+priv fn apply(moves: Vec<Move>) needs { Mac } {
+    for m in moves { Mac.move_window(m.id, m.to.x, m.to.y, m.to.w, m.to.h) }
+}
+
+priv fn run(dir: str, path: str) needs { Mac, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let config = load(path)?
+    let buf: Vec<u8> = Vec.filled<u8>(262_144, 0)
+    // Windows already handled for this setup; they are left alone until a reset.
+    let known: Set<u64> = Set.new()
+    let current: Vec<str> = []
+    Mac.init()
+    while true {
+        let n = Mac.next_event(mut buf)
+        let event = std.text.from_utf8_slice(buf[0..n])?
+        if event == "quit" { return }
+
+        n = Mac.displays(mut buf)
+        let displays = std.json.decode<Vec<Display>>(std.text.from_utf8_slice(buf[0..n])?)?
+        if displays.is_empty() { continue }
+        n = Mac.windows(mut buf)
+        let windows = std.json.decode<Vec<Window>>(std.text.from_utf8_slice(buf[0..n])?)?
+        n = Mac.front(mut buf)
+        let front = std.text.from_utf8_slice(buf[0..n])?
+
+        let key = setup_key(displays)
+        if event == "displays" && key != current { known.clear() }
+        if event == "start" || event == "displays" { current = key.clone() }
+        let at = config.setup_index(key)
+        let all: Vec<u64> = [w.id for w in windows]
+        let fresh: Vec<u64> = [w.id for w in windows if !known.contains(w.id)]
+        let mine: Vec<u64> = [w.id for w in windows if w.app == front]
+        let changed = false
+
+        if event == "save" || (event == "mode-spot" && !config.setups[at].has_spot(front)) {
+            if mine.is_empty() {
+                flash("No window")
+            } else {
+                for w in windows {
+                    if w.id == mine[0] { config.setups[at].save(w, displays) }
+                }
+                changed = true
+                flash("Saved")
+            }
+        } else if event == "save-all" {
+            let count = config.setups[at].save_all(windows, displays)
+            changed = true
+            flash("Saved $count")
+        } else if event == "mode-spot" {
+            config.setups[at].set_mode(front, .Spot)
+            changed = true
+            apply(config.setups[at].place(mine, windows, displays))
+        } else if event == "mode-tile" || event == "mode-float" {
+            config.setups[at].set_mode(front, if event == "mode-tile" { Mode.Tile } else { Mode.Float })
+            changed = true
+        } else if event == "reset" {
+            apply(config.setups[at].place(all, windows, displays))
+        } else if event == "tile" {
+            let moves = config.setups[at].tile(windows, displays)
+            if moves.is_empty() { flash("No Tile apps") }
+            apply(moves)
+        } else {
+            apply(config.setups[at].place(fresh, windows, displays))
+        }
+
+        for id in all { known.insert(id) }
+        if changed { store(dir, path, config)? }
+        Mac.menu(std.bytes.of_str(front), match config.setups[at].mode(front) { .Spot => 0, .Tile => 1, .Float => 2 })
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs } {
+    let dir = config_dir()
+    let path = "$dir/layouts.json"
+    provide { Mac } {
+        try {
+            run(dir, path)?
+            0
+        } catch {
+            std.sys.IoError { .. } => failed("Can’t read or write $path."),
+            std.Malformed { .. } | std.json.Bad { .. } => failed("$path isn’t valid. Fix or delete it, then reopen Panemia."),
+        }
+    }
+}
+
+priv fn failed(text: str) -> u8 needs { Mac } {
+    Mac.alert(std.bytes.of_str(text))
+    1
+}

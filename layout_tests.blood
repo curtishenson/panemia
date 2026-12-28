@@ -1,0 +1,108 @@
+namespace panemia
+
+priv fn desk() -> Vec<Display> {
+    [
+        Display { id: "B", x: 0.0, y: 25.0, w: 2000.0, h: 1000.0 },
+        Display { id: "A", x: 2000.0, y: 0.0, w: 1000.0, h: 1000.0 },
+    ]
+}
+
+priv fn win(id: u64, app: str, x: f64, y: f64, w: f64, h: f64) -> Window {
+    Window { id, app: app.clone(), x, y, w, h }
+}
+
+priv fn empty() -> Setup { Setup { displays: ["A", "B"], apps: [] } }
+
+test "a saved spot snaps near edges and returns the window there" {
+    let s = empty()
+    // Roughly the bottom-left three quarters of display B.
+    s.save(win(1, "finder", 8.0, 770.0, 1510.0, 250.0), desk())
+    let moves = s.place([1], [win(1, "finder", 300.0, 300.0, 400.0, 400.0)], desk())
+    assert moves.len() == 1
+    assert moves[0].to == Rect { x: 0.0, y: 775.0, w: 1500.0, h: 250.0 }
+}
+
+test "a floating middle spot keeps its own size" {
+    let s = empty()
+    s.save(win(1, "browser", 420.0, 225.0, 1180.0, 600.0), desk())
+    let to = s.place([1], [win(1, "browser", 0.0, 25.0, 100.0, 100.0)], desk())[0].to
+    assert std.f64.abs(to.x - 420.0) < 0.01 && std.f64.abs(to.w - 1180.0) < 0.01
+}
+
+test "overlapping spots on the second display" {
+    let s = empty()
+    s.save(win(1, "discord", 2000.0, 0.0, 500.0, 750.0), desk())
+    s.save(win(2, "slack", 2500.0, 250.0, 500.0, 750.0), desk())
+    let ws: Vec<Window> = [win(1, "discord", 0.0, 25.0, 300.0, 300.0), win(2, "slack", 0.0, 25.0, 300.0, 300.0)]
+    let moves = s.place([1, 2], ws, desk())
+    assert moves[0].to == Rect { x: 2000.0, y: 0.0, w: 500.0, h: 750.0 }
+    assert moves[1].to == Rect { x: 2500.0, y: 250.0, w: 500.0, h: 750.0 }
+}
+
+test "only listed windows move and a second window is offset" {
+    let s = empty()
+    s.save(win(1, "editor", 1000.0, 25.0, 1000.0, 1000.0), desk())
+    let ws: Vec<Window> = [win(2, "editor", 50.0, 50.0, 300.0, 300.0), win(1, "editor", 1000.0, 25.0, 1000.0, 1000.0)]
+    let moves = s.place([2], ws, desk())
+    assert moves.len() == 1
+    assert moves[0].id == 2
+    assert moves[0].to == Rect { x: 1028.0, y: 53.0, w: 972.0, h: 972.0 }
+}
+
+test "apps without a spot stay put" {
+    let s = empty()
+    s.set_mode("notes", .Float)
+    let ws: Vec<Window> = [win(1, "notes", 0.0, 25.0, 9.0, 9.0), win(2, "other", 0.0, 25.0, 9.0, 9.0)]
+    assert s.place([1, 2], ws, desk()).len() == 0
+}
+
+test "save all uses the frontmost window and skips tile and float apps" {
+    let s = empty()
+    s.set_mode("notes", .Float)
+    s.set_mode("term", .Tile)
+    let ws: Vec<Window> = [
+        win(1, "editor", 1000.0, 25.0, 1000.0, 1000.0),
+        win(2, "editor", 0.0, 25.0, 1000.0, 1000.0),
+        win(3, "notes", 0.0, 25.0, 500.0, 500.0),
+        win(4, "term", 0.0, 25.0, 500.0, 500.0),
+    ]
+    assert s.save_all(ws, desk()) == 1
+    assert s.mode("editor") == .Spot
+    assert s.mode("notes") == .Float
+    assert s.place([1], ws, desk())[0].to.x == 1000.0
+}
+
+test "tile fills each display with its own tile windows" {
+    let s = empty()
+    s.set_mode("term", .Tile)
+    let ws: Vec<Window> = [
+        win(1, "term", 0.0, 25.0, 500.0, 500.0),
+        win(2, "term", 10.0, 25.0, 500.0, 500.0),
+        win(3, "term", 20.0, 25.0, 500.0, 500.0),
+        win(4, "term", 2100.0, 25.0, 500.0, 500.0),
+        win(5, "other", 0.0, 25.0, 500.0, 500.0),
+    ]
+    let moves = s.tile(ws, desk())
+    assert moves.len() == 4
+    assert moves[2].to == Rect { x: 0.0, y: 525.0, w: 2000.0, h: 500.0 }
+    assert moves[3].to == Rect { x: 2000.0, y: 0.0, w: 1000.0, h: 1000.0 }
+}
+
+test "each display combination has its own setup, in any order" {
+    let c = Config { setups: [] }
+    let both = setup_key(desk())
+    assert both == ["A", "B"]
+    assert c.setup_index(both) == 0
+    assert c.setup_index(["A"]) == 1
+    assert c.setup_index(both) == 0
+}
+
+test "config survives a save and load" {
+    let c = Config { setups: [empty()] }
+    c.setups[0].save(win(1, "editor", 1000.0, 25.0, 1000.0, 1000.0), desk())
+    c.setups[0].set_mode("notes", .Float)
+    let back = std.json.decode<Config>(std.json.encode(c))?
+    assert back.setups[0].mode("editor") == .Spot
+    assert back.setups[0].has_spot("editor")
+    assert !back.setups[0].has_spot("notes")
+}

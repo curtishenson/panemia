@@ -1,0 +1,196 @@
+/// Pure layout rules: spots, snapping, tiling, and which window goes where.
+namespace panemia
+
+@derive(Copy, Eq, Show)
+pub struct Rect { pub x: f64, pub y: f64, pub w: f64, pub h: f64 }
+
+@derive(std.Json)
+pub struct Display { pub id: str, pub x: f64, pub y: f64, pub w: f64, pub h: f64 }
+
+@derive(std.Json)
+pub struct Window { pub id: u64, pub app: str, pub x: f64, pub y: f64, pub w: f64, pub h: f64 }
+
+/// A saved place, as fractions of a display's usable area.
+@derive(std.Json)
+pub struct Spot { pub display: str, pub x: f64, pub y: f64, pub w: f64, pub h: f64 }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Mode { Spot, Tile, Float }
+
+/// How one app behaves. `spot` is kept while the app is in another mode.
+@derive(std.Json)
+pub struct App { pub id: str, pub mode: Mode, pub spot: Option<Spot> }
+
+/// The layout for one combination of displays, whose ids are sorted.
+@derive(std.Json)
+pub struct Setup { pub displays: Vec<str>, pub apps: Vec<App> }
+
+@derive(std.Json)
+pub struct Config { pub setups: Vec<Setup> }
+
+@derive(Copy)
+pub struct Move { pub id: u64, pub to: Rect }
+
+const SNAP: f64 = 0.02
+const CASCADE: f64 = 28.0
+
+pub fn Window.rect(w: Window) -> Rect { Rect { x: w.x, y: w.y, w: w.w, h: w.h } }
+
+pub fn Display.rect(d: Display) -> Rect { Rect { x: d.x, y: d.y, w: d.w, h: d.h } }
+
+/// Moves a fraction onto a nearby screen edge, quarter, third or half.
+pub fn snap(v: f64) -> f64 {
+    let lines: Vec<f64> = [0.0, 0.25, 1.0 / 3.0, 0.5, 2.0 / 3.0, 0.75, 1.0]
+    for line in lines {
+        if std.f64.abs(v - line) <= SNAP { return line }
+    }
+    v
+}
+
+priv fn overlap(a: Rect, b: Rect) -> f64 {
+    let w = std.f64.min(a.x + a.w, b.x + b.w) - std.f64.max(a.x, b.x)
+    let h = std.f64.min(a.y + a.h, b.y + b.h) - std.f64.max(a.y, b.y)
+    if w <= 0.0 || h <= 0.0 { 0.0 } else { w * h }
+}
+
+/// Index of the display showing most of `r`.
+pub fn display_of(r: Rect, displays: Vec<Display>) -> u64 {
+    let best: u64 = 0
+    let most: f64 = 0.0
+    for i in 0..displays.len() {
+        let area = overlap(r, displays[i].rect())
+        if area > most {
+            most = area
+            best = i
+        }
+    }
+    best
+}
+
+/// The spot a window occupies now, with near-aligned edges snapped.
+pub fn spot_of(r: Rect, d: Display) -> Spot {
+    let left = snap((r.x - d.x) / d.w)
+    let right = snap((r.x + r.w - d.x) / d.w)
+    let top = snap((r.y - d.y) / d.h)
+    let bottom = snap((r.y + r.h - d.y) / d.h)
+    Spot { display: d.id.clone(), x: left, y: top, w: right - left, h: bottom - top }
+}
+
+pub fn Spot.rect(s: Spot, d: Display) -> Rect {
+    Rect { x: d.x + s.x * d.w, y: d.y + s.y * d.h, w: s.w * d.w, h: s.h * d.h }
+}
+
+/// The sorted display ids that identify a setup.
+pub fn setup_key(displays: Vec<Display>) -> Vec<str> {
+    let ids: Vec<str> = [d.id.clone() for d in displays]
+    ids.sort()
+    ids
+}
+
+/// Index of the setup for `key`, adding an empty one if it is new.
+pub fn Config.setup_index(mut c: Config, key: Vec<str>) -> u64 {
+    for i in 0..c.setups.len() {
+        if c.setups[i].displays == key { return i }
+    }
+    c.setups.push(Setup { displays: key.clone(), apps: [] })
+    c.setups.len() - 1
+}
+
+priv fn Setup.find(s: Setup, app: str) -> Option<u64> {
+    for i in 0..s.apps.len() {
+        if s.apps[i].id == app { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Setup.mode(s: Setup, app: str) -> Mode {
+    if s.find(app) is .Some(i) { s.apps[i].mode } else { .Float }
+}
+
+pub fn Setup.set_mode(mut s: Setup, app: str, mode: Mode) {
+    if s.find(app) is .Some(i) {
+        s.apps[i].mode = mode
+    } else {
+        s.apps.push(App { id: app.clone(), mode, spot: .None })
+    }
+}
+
+pub fn Setup.has_spot(s: Setup, app: str) -> bool {
+    if s.find(app) is .Some(i) { s.apps[i].spot.is_some() } else { false }
+}
+
+/// Saves `w`'s current place as its app's spot.
+pub fn Setup.save(mut s: Setup, w: Window, displays: Vec<Display>) {
+    let spot = spot_of(w.rect(), displays[display_of(w.rect(), displays)])
+    s.set_mode(w.app, .Spot)
+    if s.find(w.app) is .Some(i) { s.apps[i].spot = .Some(move spot) }
+}
+
+/// Saves a spot for each app from its frontmost window, except apps marked Tile or Float.
+pub fn Setup.save_all(mut s: Setup, windows: Vec<Window>, displays: Vec<Display>) -> u64 {
+    let done: Set<str> = Set.new()
+    for w in windows {
+        if done.contains(w.app) { continue }
+        if s.find(w.app).is_some() && s.mode(w.app) != .Spot { continue }
+        s.save(w, displays)
+        done.insert(w.app.clone())
+    }
+    done.len()
+}
+
+priv fn near(a: Rect, b: Rect) -> bool { std.f64.abs(a.x - b.x) < 4.0 && std.f64.abs(a.y - b.y) < 4.0 }
+
+/// Moves for the windows in `ids`. A spot already held by another window of the app is offset.
+pub fn Setup.place(s: Setup, ids: Vec<u64>, windows: Vec<Window>, displays: Vec<Display>) -> Vec<Move> {
+    let moves: Vec<Move> = []
+    let taken: Vec<(str, Rect)> = [(w.app.clone(), w.rect()) for w in windows if !ids.contains(w.id)]
+    for w in windows {
+        if !ids.contains(w.id) || s.mode(w.app) != .Spot { continue }
+        let .Some(i) = s.find(w.app) else { continue }
+        let .Some(spot) = s.apps[i].spot.clone() else { continue }
+        for d in displays {
+            if d.id != spot.display { continue }
+            let to = spot.rect(d)
+            for _ in 0..8 {
+                let clash = false
+                for t in taken {
+                    if t.0 == w.app && near(t.1, to) { clash = true }
+                }
+                if !clash { break }
+                to = Rect { x: to.x + CASCADE, y: to.y + CASCADE, w: to.w - CASCADE, h: to.h - CASCADE }
+            }
+            taken.push((w.app.clone(), to))
+            moves.push(Move { id: w.id, to })
+        }
+    }
+    moves
+}
+
+/// `n` cells covering `area`; a short last row stretches to fill it.
+pub fn grid(n: u64, area: Rect) -> Vec<Rect> {
+    let cells: Vec<Rect> = []
+    if n == 0 { return cells }
+    let cols: u64 = 1
+    while cols * cols < n { cols += 1 }
+    let rows = (n + cols - 1) / cols
+    let h = area.h / rows.to_f64()
+    for i in 0..n {
+        let row = i / cols
+        let in_row = if row + 1 == rows { n - row * cols } else { cols }
+        let w = area.w / in_row.to_f64()
+        cells.push(Rect { x: area.x + (i % cols).to_f64() * w, y: area.y + row.to_f64() * h, w, h })
+    }
+    cells
+}
+
+/// Arranges the Tile apps' windows in a grid on the display each one is on.
+pub fn Setup.tile(s: Setup, windows: Vec<Window>, displays: Vec<Display>) -> Vec<Move> {
+    let moves: Vec<Move> = []
+    for i in 0..displays.len() {
+        let ids: Vec<u64> = [w.id for w in windows if s.mode(w.app) == .Tile && display_of(w.rect(), displays) == i]
+        ids.sort()
+        let cells = grid(ids.len(), displays[i].rect())
+        for j in 0..ids.len() { moves.push(Move { id: ids[j], to: cells[j] }) }
+    }
+    moves
+}

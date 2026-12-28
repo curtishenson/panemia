@@ -1,0 +1,13 @@
+Package {
+    name: "panemia"
+    entry: "panemia.main"
+    caps: [.Fs, .Env, .Stdio]
+    ffi: Ffi {
+        symbols: ["pan_*"]
+        macos: Link {
+            frameworks: ["AppKit", "ApplicationServices", "Carbon", "ServiceManagement"]
+            c_sources: ["host.m"]
+            c_flags: ["-fobjc-arc"]
+        }
+    }
+}
